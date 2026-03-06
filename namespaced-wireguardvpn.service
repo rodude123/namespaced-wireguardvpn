@@ -1,8 +1,10 @@
 [Unit]
 Description=Namespaced WireguardVPN connection
+After=network.target
 
 [Service]
-ExecStart=/where/script/is/located/namespaced-wireguardvpn --config /etc/openvpn/freenl.ovpn
+# Example: --configs takes a folder of .conf files, --config takes a single .conf file
+ExecStart=/where/script/is/located/namespaced-wireguardvpn --configs /etc/wireguard/configs
 Restart=always
 
 [Install]

@@ -1,413 +1,264 @@
 #!/usr/bin/python3
-
-"""
-Wrap openvpn to run across two network namespaces:
-
-    1. The root namespace has its original routes, enabling SIGUSR1 restart.
-    2. The adapter tun0 is moved to a separate namespace (default name
-       `protected`), where all traffic is routed over tun0. This namespace
-       is secure against deanonymization attacks like DHCP route injection,
-       "port fail", and ValdikSS's asymmetric routing trick.
-"""
-
 import argparse
-import base64
 import logging
 import os
-import os.path
+import random
 import re
+import signal
 import subprocess
 import sys
+import time
 import tempfile
-from collections import defaultdict
 
-VERSION = '0.6.0'
+LOG = logging.getLogger('namespaced-wireguard')
 
-LOG = logging.getLogger()
-
+IP_CMD = 'ip'
+WG_CMD = 'wg'
 DEFAULT_NAMESPACE = "protected"
 
-OPENVPN_CMD = '/usr/sbin/openvpn'
-IP_CMD = '/sbin/ip'
-NSENTER_CMD = '/usr/bin/nsenter'
-MOUNT_CMD = '/bin/mount'
-UMOUNT_CMD = '/bin/umount'
+class VPNManager:
+    def __init__(self, namespace, config=None, configs_dir=None, check_interval=900):
+        self.namespace = namespace
+        self.config = config
+        self.configs_dir = configs_dir
+        self.check_interval = check_interval
+        self.current_config = None
+        self.running = True
 
-# Python thinks this is valid b64 for the empty string,
-# but this may not be universal
-B64_EMPTY_SENTINEL = '='
+    def get_configs(self):
+        """Returns a list of available configuration files."""
+        if self.configs_dir:
+            if not os.path.isdir(self.configs_dir):
+                LOG.error("Configs directory %s does not exist", self.configs_dir)
+                return []
+            return [os.path.join(self.configs_dir, f) for f in os.listdir(self.configs_dir) if f.endswith('.conf')]
+        return [self.config] if self.config else []
 
+    def pick_random_config(self):
+        """Picks a random configuration file from the available ones."""
+        configs = self.get_configs()
+        if not configs:
+            raise Exception("No Wireguard configuration files found")
+        if len(configs) > 1 and self.current_config in configs:
+            configs.remove(self.current_config)
+        return random.choice(configs)
 
-def _enter_namespace_cmd(namespace):
-    """Generate a prefix for a command so that it will execute in `namespace`."""
-    if namespace is None:
-        return []
-    elif namespace == '':
-        # the root namespace is not named so it cannot be entered with ip-netns
-        # we need to reset the mount namespace as well for unclear reasons
-        return [NSENTER_CMD, '-m', '-n', '-t', '1', '--']
-    else:
-        return [IP_CMD, 'netns', 'exec', namespace]
+    def run_cmd(self, cmd, netns=None, check=True):
+        """Executes a command, optionally inside a network namespace."""
+        if netns:
+            cmd = [IP_CMD, 'netns', 'exec', netns] + cmd
+        LOG.debug("Running: %s", " ".join(cmd))
+        if check:
+            return subprocess.check_call(cmd)
+        else:
+            return subprocess.call(cmd)
 
+    def cleanup(self):
+        """Removes the namespace and associated network interfaces."""
+        LOG.info("Cleaning up namespace and interfaces...")
+        self.run_cmd([IP_CMD, 'netns', 'del', self.namespace], check=False)
+        self.run_cmd([IP_CMD, 'link', 'del', 'br-vpn'], check=False)
+        self.run_cmd([IP_CMD, 'link', 'del', 'veth-host'], check=False)
+        etc_namespace = os.path.join('/etc/netns', self.namespace)
+        if os.path.exists(etc_namespace):
+            try:
+                import shutil
+                shutil.rmtree(etc_namespace)
+            except Exception as e:
+                LOG.warning("Failed to remove %s: %s", etc_namespace, e)
 
-def _adapter_names(namespace):
-    """Parse `ip link show` output and get the interface names."""
-    cmd = _enter_namespace_cmd(namespace) + [IP_CMD, 'link', 'show']
-    output = subprocess.check_output(cmd)
-    # example line of output:
-    # 2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP [...]
-    matches = re.finditer(br'^[0-9]+: (.+):', output, re.MULTILINE)
-    return [match.group(1) for match in matches]
+    def setup_namespace(self):
+        """Creates the network namespace and sets up host connectivity."""
+        LOG.info("Setting up namespace %s", self.namespace)
+        self.cleanup() # Start with a clean slate
+        
+        self.run_cmd([IP_CMD, 'netns', 'add', self.namespace])
+        self.run_cmd([IP_CMD, 'link', 'set', 'lo', 'up'], netns=self.namespace)
+        
+        # Setup host access (Host: 10.0.0.1, NS: 10.0.0.2)
+        # Using a bridge to allow the host to have an IP in the same subnet
+        self.run_cmd([IP_CMD, 'link', 'add', 'br-vpn', 'type', 'bridge'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'br-vpn', 'up'])
+        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.1/16', 'dev', 'br-vpn'])
+        
+        self.run_cmd([IP_CMD, 'link', 'add', 'veth-host', 'type', 'veth', 'peer', 'name', 'veth-ns'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host', 'master', 'br-vpn'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host', 'up'])
+        
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-ns', 'netns', self.namespace])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-ns', 'up'], netns=self.namespace)
+        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.2/16', 'dev', 'veth-ns'], netns=self.namespace)
 
+    def parse_wg_config(self, path):
+        """Parses a Wireguard config file to extract Address and DNS."""
+        with open(path, 'r') as f:
+            content = f.read()
+        
+        # Strip comments
+        content = re.sub(r'#.*', '', content)
+        
+        interface_match = re.search(r'\[Interface\](.*?)(\[Peer\]|\Z)', content, re.S | re.I)
+        if not interface_match:
+            raise Exception(f"Invalid Wireguard config in {path}: missing [Interface] section")
+        
+        interface_section = interface_match.group(1)
+        addresses = re.findall(r'Address\s*=\s*(.*)', interface_section, re.I)
+        dns = re.findall(r'DNS\s*=\s*(.*)', interface_section, re.I)
+        
+        addr_list = [a.strip() for line in addresses for a in line.split(',')]
+        dns_list = [d.strip() for line in dns for d in line.split(',')]
+        
+        return addr_list, dns_list
 
-def setup_namespace(namespace):
-    """Ensure `namespace` exists and contains only a loopback adapter."""
-    if os.path.exists(os.path.join('/var/run/netns', namespace)):
-        adapters = _adapter_names(namespace)
-        if adapters != [b'lo'] and adapters != [b'br0`'] and adapters != [b'veth1'] and adapters != [b'veth2']:
-            LOG.error('Namespace %s already has adapters %s, exiting.' % (namespace, adapters))
-            raise Exception
+    def connect(self, config_path):
+        """Sets up the Wireguard interface inside the namespace."""
+        LOG.info("Connecting using config: %s", config_path)
+        addr_list, dns_list = self.parse_wg_config(config_path)
+        
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as tmp:
+            with open(config_path, 'r') as f:
+                for line in f:
+                    if re.match(r'^\s*(Address|DNS|MTU|PostUp|PostDown|PreUp|PreDown|SaveConfig)\s*=', line, re.I):
+                        continue
+                    tmp.write(line)
+            tmp_path = tmp.name
 
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'netns', 'add', namespace])
-    subprocess.check_call(_enter_namespace_cmd(namespace) + [IP_CMD, 'link', 'set', 'lo', 'up'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'add', 'name', 'vethhost0', 'type', 'veth', 'peer', 'name', 'vethvpn0'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'add', 'name', 'vethhost1', 'type', 'veth', 'peer', 'name', 'vethvpn1'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethvpn0', 'netns', namespace])
-    subprocess.check_call(_enter_namespace_cmd(namespace) + [IP_CMD, 'link', 'set', 'vethvpn0', 'up'])
-    subprocess.check_call(_enter_namespace_cmd(namespace) + [IP_CMD, 'addr', 'add', '10.0.0.2/16', 'dev', 'vethvpn0'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethhost0', 'up'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethhost1', 'up'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'addr', 'add', '10.0.0.3/16', 'dev', 'vethvpn1'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethvpn1', 'up'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'add', 'br0', 'type', 'bridge'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'br0', 'up'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethhost0', 'master', 'br0'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'link', 'set', 'vethhost1', 'master', 'br0'])
-    subprocess.check_call(_enter_namespace_cmd('') + [IP_CMD, 'addr', 'add', '10.0.0.1/16', 'dev', 'br0'])
-    # subprocess.check_call(_enter_namespace_cmd(namespace) + [IP_CMD, 'route', 'add', 'default', 'via', '10.0.0.1'])
+        try:
+            # Wireguard namespace trick: create in host, move to NS. 
+            # This allows the encrypted tunnel to use the host's routing table for outer packets.
+            self.run_cmd([IP_CMD, 'link', 'add', 'wg0', 'type', 'wireguard'])
+            self.run_cmd([IP_CMD, 'link', 'set', 'wg0', 'netns', self.namespace])
+            
+            self.run_cmd([WG_CMD, 'setconf', 'wg0', tmp_path], netns=self.namespace)
+            
+            for addr in addr_list:
+                self.run_cmd([IP_CMD, 'addr', 'add', addr, 'dev', 'wg0'], netns=self.namespace)
+            
+            self.run_cmd([IP_CMD, 'link', 'set', 'wg0', 'up'], netns=self.namespace)
+            
+            # Default route through VPN
+            self.run_cmd([IP_CMD, 'route', 'add', 'default', 'dev', 'wg0'], netns=self.namespace)
+            
+            self.setup_dns(dns_list)
+            self.current_config = config_path
+        except Exception as e:
+            self.run_cmd([IP_CMD, 'link', 'del', 'wg0'], check=False, netns=self.namespace)
+            raise e
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
-def parse_dhcp_opts(env):
-    """Parse DNS servers pushed by the server as DHCP options from the env."""
-    dnsopt_to_values = defaultdict(list)
-    i = 1
-    while True:
-        foreign_opt = env.get('foreign_option_%d' % (i,))
-        if not foreign_opt:
-            break
-        # e.g., foreign_option_1=dhcp-option DNS 8.8.8.8
-        # or    foreign_option_1=dhcp-option DNS6 2001:4860:4860::8888
-        if foreign_opt.startswith('dhcp-option'):
-            opt_pieces = foreign_opt.split()
-            if len(opt_pieces) == 3:
-                dnsopt_to_values[opt_pieces[1]].append(opt_pieces[2])
-        i += 1
-    return dnsopt_to_values
-
-
-def write_resolvconf(outfile, opts):
-    """Write a resolv.conf file from DHCP options."""
-    MAX_NAMESERVERS = 3
-    MAX_SEARCH_DOMAINS = 6
-    MAX_SEARCH_LEN = 256
-
-    # Treat IPv6 nameservers the same as IPv4 nameservers
-    nameservers = (opts['DNS'] + opts['DNS6'])[:MAX_NAMESERVERS]
-    if len(opts['DOMAIN']) == 1:
-        domain = opts['DOMAIN'][0]
-        search = opts['DOMAIN-SEARCH'][:MAX_SEARCH_DOMAINS]
-    else:
-        domain = None
-        search = (opts['DOMAIN'] + opts['DOMAIN-SEARCH'])[:MAX_SEARCH_DOMAINS]
-
-    search_string = ' '.join(search)
-    if len(search_string) > MAX_SEARCH_LEN:
-        LOG.warning(
-            'Search domains exceed %d-character limit, not writing to resolv.conf' %
-            (MAX_SEARCH_LEN,),
-        )
-        search_string = None
-
-    if domain:
-        print('domain', domain, file=outfile)
-    if search_string:
-        print('search', search_string, file=outfile)
-    for addr in nameservers:
-        print('nameserver', addr, file=outfile)
-
-    if not nameservers:
-        LOG.warning('No nameservers were set')
-
-
-def setup_dns(namespace, dns_type):
-    """Write a namespaced resolv.conf at /etc/netns/${NAMESPACE}/resolv.conf."""
-    if dns_type == 'push':
-        resolv_data = parse_dhcp_opts(os.environ)
-    else:
-        nameservers = [addr.strip() for addr in dns_type.split(',')]
-        # XXX pass ipv6 nameservers under the 'DNS' option, we treat them the same
-        resolv_data = {'DNS': nameservers, 'DNS6': [], 'DOMAIN': [], 'DOMAIN-SEARCH': []}
-
-    mountdir = None
-    if namespace != '':
-        etc_namespace = os.path.join('/etc/netns', namespace)
-        etc_resolvconf = os.path.join(etc_namespace, 'resolv.conf')
+    def setup_dns(self, dns_list):
+        """Configures DNS for the namespace using /etc/netns/."""
+        if not dns_list:
+            LOG.warning("No DNS servers found in config")
+            return
+            
+        etc_namespace = os.path.join('/etc/netns', self.namespace)
         if not os.path.isdir(etc_namespace):
             os.makedirs(etc_namespace, 0o755)
-    else:
-        # https://superuser.com/a/389262
-        # we may be running under `ip netns exec`, so we need to access the underlying
-        # /etc/resolv.conf file, which may be shadowed by a current bind mount.
-        # to bypass this, create a new, nonrecursive bind mount of /, then access
-        # etc/resolv.conf under that path.
-        mountdir = tempfile.mkdtemp()
-        subprocess.check_call([MOUNT_CMD, '--bind', '/', mountdir])
-        etc_resolvconf = os.path.join(mountdir, 'etc/resolv.conf')
+        
+        resolv_conf = os.path.join(etc_namespace, 'resolv.conf')
+        with open(resolv_conf, 'w') as f:
+            for dns in dns_list:
+                f.write(f"nameserver {dns}\n")
+        LOG.debug("Wrote DNS config to %s", resolv_conf)
 
-    try:
-        with open(etc_resolvconf, 'w') as outfile:
-            write_resolvconf(outfile, resolv_data)
-    finally:
-        if mountdir is not None:
-            subprocess.check_call([UMOUNT_CMD, mountdir])
-            os.rmdir(mountdir)
+    def disconnect(self):
+        """Brings down the Wireguard interface."""
+        LOG.info("Disconnecting current VPN...")
+        self.run_cmd([IP_CMD, 'link', 'del', 'wg0'], netns=self.namespace, check=False)
+        self.current_config = None
 
+    def check_alive(self):
+        """Checks if the VPN connection is alive by pinging a public IP."""
+        try:
+            subprocess.check_call(
+                [IP_CMD, 'netns', 'exec', self.namespace, 'ping', '-c', '1', '-W', '5', '1.1.1.1'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            return True
+        except subprocess.CalledProcessError:
+            return False
 
-def assert_all_or_none(message, *variables):
-    if any(variables) and not all(variables):
-        raise ValueError(message, *variables)
-    return any(variables)
+    def handle_signal(self, signum, frame):
+        """Gracefully handle termination signals."""
+        LOG.info("Received signal %d, stopping...", signum)
+        self.running = False
 
-
-def route_up(args):
-    """Active ingredient: set up routing and DNS in the new namespace."""
-    namespace, dns_type, preexisting_routeup, disable_arg = args
-    disable_ipv4, disable_ipv6 = deserialize_disableargs(disable_arg)
-
-    dev = os.getenv('dev')
-
-    if not dev:
-        raise ValueError("Missing dev environment variable")
-
-    # this is the local IPv4 assigned to the tun adapter
-    ifconfig_local = os.getenv('ifconfig_local')
-    # this is the default gateway for the tun adapter (typically private IP space)
-    route_vpn_gateway = os.getenv('route_vpn_gateway')
-
-    ifconfig_ipv6_local = os.getenv('ifconfig_ipv6_local')
-    ifconfig_ipv6_remote = os.getenv('ifconfig_ipv6_remote')
-    ifconfig_ipv6_netbits = os.getenv('ifconfig_ipv6_netbits')
-
-    have_ipv4 = assert_all_or_none(
-        "Bad ipv4 options pushed from server", ifconfig_local, route_vpn_gateway
-    )
-    have_ipv6 = assert_all_or_none(
-        "Bad ipv6 options pushed from server",
-        ifconfig_ipv6_local, ifconfig_ipv6_remote, ifconfig_ipv6_netbits
-    )
-
-    ipv4_enabled = have_ipv4 and not disable_ipv4
-    ipv6_enabled = have_ipv6 and not disable_ipv6
-    if not ipv4_enabled and not ipv6_enabled:
-        raise ValueError("Both IPv4 and IPv6 are either unavailable or have been disabled")
-
-    # transfer the tunnel interface and set it to UP
-    target = namespace if namespace != '' else '1'
-    subprocess.check_call([IP_CMD, 'link', 'set', dev, 'netns', target])
-    subprocess.check_call(
-        _enter_namespace_cmd(namespace) +
-        [IP_CMD, 'link', 'set', dev, 'up']
-    )
-
-    if ipv4_enabled:
-        peer_addr = '%s/32' % (route_vpn_gateway,)
-        # give it its ipv4 address
-        subprocess.check_call(
-            _enter_namespace_cmd(namespace) +
-            [IP_CMD, 'addr', 'add', ifconfig_local, 'peer', peer_addr, 'dev', dev]
-        )
-        # route all traffic over the tunnel
-        subprocess.check_call(
-            _enter_namespace_cmd(namespace) +
-            [IP_CMD, 'route', 'add', 'default', 'dev', dev]
-        )
-
-    if ipv6_enabled:
-        # analogous steps for ipv6
-        peer_addr = '%s/%s' % (ifconfig_ipv6_remote, ifconfig_ipv6_netbits)
-        subprocess.check_call(
-            _enter_namespace_cmd(namespace) +
-            [IP_CMD, '-6', 'addr', 'add', ifconfig_ipv6_local, 'peer', peer_addr, 'dev', dev]
-        )
-        subprocess.check_call(
-            _enter_namespace_cmd(namespace) +
-            [IP_CMD, '-6', 'route', 'add', 'default', 'dev', dev]
-        )
-
-    setup_dns(namespace, dns_type)
-
-    if preexisting_routeup != B64_EMPTY_SENTINEL:
-        routeup_cmd = base64.b64decode(preexisting_routeup)
-        # openvpn uses execve(2), which looks in the current directory, but
-        # subprocess won't (with or without shell=True)
-        if not routeup_cmd.startswith(b'/'):
-            routeup_cmd = b'./' + routeup_cmd
-        # XXX i can't figure out how to reimplement openvpn's command lexer,
-        # just toss the command into /bin/sh's maw
-        subprocess.check_call(routeup_cmd, shell=True)
-
-    return 0
-
-
-def routeup_from_config(config_file_obj):
-    """Extract any preexisting route-up directive from an OpenVPN config."""
-    route_up = None
-    for line in config_file_obj:
-        match = re.match(r'\s*route-up (.*)', line)
-        if match:
-            route_up = match.group(1).strip()
-    if route_up:
-        # openvpn's config parser requires that script directives only take
-        # a single argument, so the executable has to be quoted together with
-        # its arguments. strip off a layer of " as necessary:
-        if route_up.startswith('"'):
-            # this does not check if the final quote is escaped, but it's fine,
-            # we can be a little more permissive than openvpn itself
-            if route_up.endswith('"'):
-                return route_up[1:-1]
-            else:
-                raise ValueError('Bad route-up directive', route_up)
-        else:
-            return route_up
-    else:
-        return None
-
-
-class InvalidArgs(ValueError):
-    pass
-
-
-def serialize_disableargs(disable_ipv4, disable_ipv6):
-    if disable_ipv4:
-        return '4'
-    elif disable_ipv6:
-        return '6'
-    else:
-        return '0'
-
-
-def deserialize_disableargs(arg):
-    if arg == '4':
-        return True, False
-    elif arg == '6':
-        return False, True
-    else:
-        return False, False
-
-
-def parse_validate_args(cl_args):
-    # XXX implement --help "manually" so as to always display the program version
-    parser = argparse.ArgumentParser(usage='%(prog)s [OPTIONS] OPENVPN_ARGS...', add_help=False)
-    parser.add_argument(
-        "--namespace",
-        help="""Name of target network namespace (default: `%s`). For the root namespace,
-        pass the empty string.""" % (DEFAULT_NAMESPACE,),
-        default=DEFAULT_NAMESPACE
-    )
-    parser.add_argument(
-        "--dns", default="push", help="""
-        Set DNS in the namespace. By default, attempt to set nameservers from
-        from server-pushed DHCP options. Anything else will be interpreted
-        as a comma-delimited list of IPv4 or IPv6 nameserver addresses."""
-    )
-    parser.add_argument(
-        "--disable-ipv6", action='store_true',
-        help="Disable IPv6 addresses and routes pushed by the server"
-    )
-    parser.add_argument(
-        "--disable-ipv4", action='store_true',
-        help="Disable IPv4 addresses and routes pushed by the server"
-    )
-    parser.add_argument(
-        '-h', '--help',
-        action='store_true',
-        help='show this help message and exit',
-    )
-    parser.add_argument("--version", action='version', version='%(prog)s ' + VERSION)
-    # hidden argument so we can capture any preexisting route-up
-    parser.add_argument('--route-up', help=argparse.SUPPRESS, dest='route_up')
-    args, openvpn_args = parser.parse_known_args(cl_args)
-
-    error = None
-    if args.help:
-        error = None
-    elif re.search(r'\s', args.namespace):
-        error = 'Invalid namespace'
-    elif re.search(r'\s', args.dns):
-        error = 'Invalid DNS string'
-    elif args.disable_ipv4 and args.disable_ipv6:
-        error = 'Cannot disable both IPv4 and IPv6'
-    elif len(openvpn_args) == 0:
-        error = 'Must supply arguments to pass to openvpn(8)'
-    if error or args.help:
-        print('namespaced-openvpn', VERSION, end='\n\n')
-        parser.print_help()
-        if error:
-            print('\nnamespaced-openvpn: error: %s' % (error,))
-        raise InvalidArgs
-
-    # see if they passed --config, so we can extract any route-up command.
-    # XXX this is not included in the normal args to avoid changing the
-    # ordering of --config w.r.t. other command-line openvpn args, which
-    # affects whether a config file option overrides a CLA or vice versa
-    config_arg_parser = argparse.ArgumentParser()
-    config_arg_parser.add_argument('--config')
-    config_args, _ = config_arg_parser.parse_known_args(openvpn_args)
-
-    preexisting_routeup = None
-    if args.route_up is not None:
-        preexisting_routeup = args.route_up.strip()
-    elif config_args.config is not None:
-        with open(config_args.config) as config_file_obj:
-            preexisting_routeup = routeup_from_config(config_file_obj)
-    if preexisting_routeup:
-        # make this the native string type, to match `namespace` and `dns`
-        preexisting_routeup = base64.b64encode(preexisting_routeup.encode('utf-8')).decode('ascii')
-    else:
-        preexisting_routeup = B64_EMPTY_SENTINEL
-    return args, openvpn_args, preexisting_routeup
-
+    def run(self):
+        """Main execution loop."""
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        signal.signal(signal.SIGINT, self.handle_signal)
+        
+        try:
+            self.setup_namespace()
+            
+            config = self.pick_random_config()
+            self.connect(config)
+            
+            last_check = time.time()
+            LOG.info("VPN is up. Starting health check loop (interval: %ds)", self.check_interval)
+            
+            while self.running:
+                # Check if it's time for a health check
+                if time.time() - last_check >= self.check_interval:
+                    LOG.info("Performing health check...")
+                    if not self.check_alive():
+                        LOG.warning("VPN connection health check failed! Rotating config...")
+                        self.disconnect()
+                        try:
+                            new_config = self.pick_random_config()
+                            self.connect(new_config)
+                            LOG.info("Successfully reconnected to %s", new_config)
+                        except Exception as e:
+                            LOG.error("Failed to reconnect: %s. Will retry later.", e)
+                    else:
+                        LOG.debug("Health check passed.")
+                    last_check = time.time()
+                
+                time.sleep(1)
+                
+        finally:
+            self.cleanup()
+            LOG.info("Exited.")
 
 def main():
-    logging.basicConfig()
-    script_type = os.getenv('script_type')
-    if script_type == 'route-up':
-        return route_up(sys.argv[1:])
+    parser = argparse.ArgumentParser(description="Wireguard VPN in a separate network namespace")
+    parser.add_argument("--namespace", default=DEFAULT_NAMESPACE, help="Name of the network namespace")
+    parser.add_argument("--config", help="Path to a single Wireguard .conf file")
+    parser.add_argument("--configs", help="Path to a directory containing Wireguard .conf files")
+    parser.add_argument("--interval", type=int, default=900, help="Health check interval in seconds (default: 900)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
+    
+    args = parser.parse_args()
+    
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format='%(asctime)s [%(levelname)s] %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+    
+    config_to_use = args.config
+    configs_dir_to_use = args.configs
+    
+    if configs_dir_to_use:
+        config_to_use = None
+    elif not config_to_use:
+        parser.error("You must provide either --config or --configs")
 
+    manager = VPNManager(
+        namespace=args.namespace,
+        config=config_to_use,
+        configs_dir=configs_dir_to_use,
+        check_interval=args.interval
+    )
+    
     try:
-        args, openvpn_args, preexisting_routeup = parse_validate_args(sys.argv[1:])
-    except InvalidArgs:
-        return 1
+        manager.run()
+    except Exception as e:
+        LOG.exception("A fatal error occurred")
+        sys.exit(1)
 
-    setup_namespace(args.namespace)
-
-    execv_args = ['openvpn']
-    execv_args += openvpn_args
-    # OK, don't bother assigning an IP to the tun, or creating routes;
-    # we'll just have to do it all over again in the protected namespace
-    execv_args += ['--ifconfig-noexec', '--route-noexec']
-    # there's no legitimate use case for `script-security 3` client-side
-    execv_args += ['--script-security', '2']
-    # pass our own path as the route-up, with some extra data
-    namespace = args.namespace if args.namespace != "" else '""'
-    disable_arg = serialize_disableargs(args.disable_ipv4, args.disable_ipv6)
-    script_name = os.path.abspath(__file__)
-    execv_args += [
-        '--route-up',
-        '%s %s %s %s %s' % (script_name, namespace, args.dns, preexisting_routeup, disable_arg)
-    ]
-
-    os.execv(OPENVPN_CMD, execv_args)
-
-
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__ == "__main__":
+    main()
