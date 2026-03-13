@@ -25,24 +25,6 @@ class VPNManager:
         self.current_config = None
         self.running = True
 
-    def get_configs(self):
-        """Returns a list of available configuration files."""
-        if self.configs_dir:
-            if not os.path.isdir(self.configs_dir):
-                LOG.error("Configs directory %s does not exist", self.configs_dir)
-                return []
-            return [os.path.join(self.configs_dir, f) for f in os.listdir(self.configs_dir) if f.endswith('.conf')]
-        return [self.config] if self.config else []
-
-    def pick_random_config(self):
-        """Picks a random configuration file from the available ones."""
-        configs = self.get_configs()
-        if not configs:
-            raise Exception("No Wireguard configuration files found")
-        if len(configs) > 1 and self.current_config in configs:
-            configs.remove(self.current_config)
-        return random.choice(configs)
-
     def run_cmd(self, cmd, netns=None, check=True):
         """Executes a command, optionally inside a network namespace."""
         if netns:
@@ -56,10 +38,19 @@ class VPNManager:
     def cleanup(self):
         """Removes the namespace and associated network interfaces."""
         LOG.info("Cleaning up namespace and interfaces...")
-        self.run_cmd([IP_CMD, 'netns', 'del', self.namespace], check=False)
-        self.run_cmd([IP_CMD, 'link', 'del', 'br-vpn'], check=False)
-        self.run_cmd([IP_CMD, 'link', 'del', 'veth-host'], check=False)
+        
+        # Unlock files if they were locked
         etc_namespace = os.path.join('/etc/netns', self.namespace)
+        for target in ['resolv.conf', 'hosts']:
+            path = os.path.join(etc_namespace, target)
+            if os.path.exists(path):
+                subprocess.call(['chattr', '-i', path], stderr=subprocess.DEVNULL)
+
+        self.run_cmd([IP_CMD, 'netns', 'del', self.namespace], check=False)
+        self.run_cmd([IP_CMD, 'link', 'del', 'br0'], check=False)
+        self.run_cmd([IP_CMD, 'link', 'del', 'veth-host0'], check=False)
+        self.run_cmd([IP_CMD, 'link', 'del', 'veth-host1'], check=False)
+        
         if os.path.exists(etc_namespace):
             try:
                 import shutil
@@ -68,46 +59,67 @@ class VPNManager:
                 LOG.warning("Failed to remove %s: %s", etc_namespace, e)
 
     def setup_namespace(self):
-        """Creates the network namespace and sets up host connectivity."""
+        """Creates the network namespace and sets up host connectivity mirroring your old script."""
         LOG.info("Setting up namespace %s", self.namespace)
-        self.cleanup() # Start with a clean slate
+        self.cleanup() 
         
+        # 1. Add Namespace
         self.run_cmd([IP_CMD, 'netns', 'add', self.namespace])
+        
+        # 2. Disable IPv6 inside namespace
+        ipv6_disable_cmds = [
+            ['sysctl', '-q', '-w', 'net.ipv6.conf.all.disable_ipv6=1'],
+            ['sysctl', '-q', '-w', 'net.ipv6.conf.default.disable_ipv6=1'],
+            ['sysctl', '-q', '-w', 'net.ipv6.conf.lo.disable_ipv6=1']
+        ]
+        for cmd in ipv6_disable_cmds:
+            self.run_cmd(cmd, netns=self.namespace)
+        
         self.run_cmd([IP_CMD, 'link', 'set', 'lo', 'up'], netns=self.namespace)
         
-        # Setup host access (Host: 10.0.0.1, NS: 10.0.0.2)
-        # Using a bridge to allow the host to have an IP in the same subnet
-        self.run_cmd([IP_CMD, 'link', 'add', 'br-vpn', 'type', 'bridge'])
-        self.run_cmd([IP_CMD, 'link', 'set', 'br-vpn', 'up'])
-        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.1/16', 'dev', 'br-vpn'])
+        # 3. Setup VETH pair 0 (Namespace endpoint)
+        self.run_cmd([IP_CMD, 'link', 'add', 'veth-host0', 'type', 'veth', 'peer', 'name', 'veth-vpn0'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-vpn0', 'netns', self.namespace])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-vpn0', 'up'], netns=self.namespace)
+        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.2/16', 'dev', 'veth-vpn0'], netns=self.namespace)
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host0', 'up'])
+
+        # 4. Setup VETH pair 1 (The 10.0.0.3 endpoint in root namespace)
+        self.run_cmd([IP_CMD, 'link', 'add', 'veth-host1', 'type', 'veth', 'peer', 'name', 'veth-vpn1'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host1', 'up'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-vpn1', 'up'])
+        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.3/16', 'dev', 'veth-vpn1'])
+
+        # 5. Bridge them together to allow communication
+        self.run_cmd([IP_CMD, 'link', 'add', 'br0', 'type', 'bridge'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'br0', 'up'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host0', 'master', 'br0'])
+        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host1', 'master', 'br0'])
+        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.1/16', 'dev', 'br0'])
         
-        self.run_cmd([IP_CMD, 'link', 'add', 'veth-host', 'type', 'veth', 'peer', 'name', 'veth-ns'])
-        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host', 'master', 'br-vpn'])
-        self.run_cmd([IP_CMD, 'link', 'set', 'veth-host', 'up'])
+        # 6. Setup local hosts
+        etc_namespace = os.path.join('/etc/netns', self.namespace)
+        os.makedirs(etc_namespace, mode=0o755, exist_ok=True)
+        with open(os.path.join(etc_namespace, 'hosts'), 'w') as f:
+            f.write("127.0.0.1 localhost\n")
+            f.write("10.0.0.2  protected\n")
+            f.write("10.0.0.3  host-services\n")
         
-        self.run_cmd([IP_CMD, 'link', 'set', 'veth-ns', 'netns', self.namespace])
-        self.run_cmd([IP_CMD, 'link', 'set', 'veth-ns', 'up'], netns=self.namespace)
-        self.run_cmd([IP_CMD, 'addr', 'add', '10.0.0.2/16', 'dev', 'veth-ns'], netns=self.namespace)
+        LOG.info("Namespace initialized. Host is 10.0.0.1, Services are at 10.0.0.3")
 
     def parse_wg_config(self, path):
         """Parses a Wireguard config file to extract Address and DNS."""
         with open(path, 'r') as f:
             content = f.read()
-        
-        # Strip comments
         content = re.sub(r'#.*', '', content)
-        
         interface_match = re.search(r'\[Interface\](.*?)(\[Peer\]|\Z)', content, re.S | re.I)
         if not interface_match:
             raise Exception(f"Invalid Wireguard config in {path}: missing [Interface] section")
-        
         interface_section = interface_match.group(1)
         addresses = re.findall(r'Address\s*=\s*(.*)', interface_section, re.I)
         dns = re.findall(r'DNS\s*=\s*(.*)', interface_section, re.I)
-        
         addr_list = [a.strip() for line in addresses for a in line.split(',')]
         dns_list = [d.strip() for line in dns for d in line.split(',')]
-        
         return addr_list, dns_list
 
     def connect(self, config_path):
@@ -124,20 +136,20 @@ class VPNManager:
             tmp_path = tmp.name
 
         try:
-            # Wireguard namespace trick: create in host, move to NS. 
-            # This allows the encrypted tunnel to use the host's routing table for outer packets.
             self.run_cmd([IP_CMD, 'link', 'add', 'wg0', 'type', 'wireguard'])
             self.run_cmd([IP_CMD, 'link', 'set', 'wg0', 'netns', self.namespace])
-            
             self.run_cmd([WG_CMD, 'setconf', 'wg0', tmp_path], netns=self.namespace)
             
             for addr in addr_list:
-                self.run_cmd([IP_CMD, 'addr', 'add', addr, 'dev', 'wg0'], netns=self.namespace)
-            
+                if ':' in addr: continue
+                self.run_cmd([IP_CMD, 'addr', 'add', addr, 'dev', 'wg0'], netns=self.namespace) 
+
             self.run_cmd([IP_CMD, 'link', 'set', 'wg0', 'up'], netns=self.namespace)
-            
-            # Default route through VPN
             self.run_cmd([IP_CMD, 'route', 'add', 'default', 'dev', 'wg0'], netns=self.namespace)
+            
+            # Use 'replace' instead of 'add' because the kernel automatically creates this route
+            # when 10.0.0.2 is assigned to veth-vpn0. 'replace' avoids the "File exists" error.
+            self.run_cmd([IP_CMD, 'route', 'replace', '10.0.0.0/16', 'dev', 'veth-vpn0'], netns=self.namespace)
             
             self.setup_dns(dns_list)
             self.current_config = config_path
@@ -145,92 +157,80 @@ class VPNManager:
             self.run_cmd([IP_CMD, 'link', 'del', 'wg0'], check=False, netns=self.namespace)
             raise e
         finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            if os.path.exists(tmp_path): os.remove(tmp_path)
 
     def setup_dns(self, dns_list):
-        """Configures DNS for the namespace using /etc/netns/."""
-        if not dns_list:
-            LOG.warning("No DNS servers found in config")
-            return
-            
+        """Configures DNS and locks the file."""
         etc_namespace = os.path.join('/etc/netns', self.namespace)
-        if not os.path.isdir(etc_namespace):
-            os.makedirs(etc_namespace, 0o755)
-        
         resolv_conf = os.path.join(etc_namespace, 'resolv.conf')
+        if os.path.exists(resolv_conf):
+            subprocess.call(['chattr', '-i', resolv_conf], stderr=subprocess.DEVNULL)
+
         with open(resolv_conf, 'w') as f:
+            f.write("search .\n")
+            f.write("nameserver 1.1.1.1\n")
+            f.write("nameserver 1.0.0.1\n")
             for dns in dns_list:
-                f.write(f"nameserver {dns}\n")
-        LOG.debug("Wrote DNS config to %s", resolv_conf)
+                if ':' not in dns and dns not in ['1.1.1.1', '1.0.0.1']:
+                    f.write(f"nameserver {dns}\n")
+            f.write("options timeout:2 attempts:2 rotate ndots:1\n")
+            
+        try:
+            subprocess.check_call(['chattr', '+i', resolv_conf])
+        except: pass
+
+    def get_configs(self):
+        if self.configs_dir:
+            return [os.path.join(self.configs_dir, f) for f in os.listdir(self.configs_dir) if f.endswith('.conf')]
+        return [self.config] if self.config else []
+
+    def pick_random_config(self):
+        configs = self.get_configs()
+        if not configs: raise Exception("No configs found")
+        if len(configs) > 1 and self.current_config in configs: configs.remove(self.current_config)
+        return random.choice(configs)
 
     def disconnect(self):
-        """Brings down the Wireguard interface."""
-        LOG.info("Disconnecting current VPN...")
         self.run_cmd([IP_CMD, 'link', 'del', 'wg0'], netns=self.namespace, check=False)
         self.current_config = None
 
     def check_alive(self):
-        """Checks if the VPN connection is alive by pinging a public IP."""
         try:
-            subprocess.check_call(
-                [IP_CMD, 'netns', 'exec', self.namespace, 'ping', '-c', '1', '-W', '5', '1.1.1.1'],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
+            subprocess.check_call([IP_CMD, 'netns', 'exec', self.namespace, 'ping', '-c', '1', '-W', '5', '1.1.1.1'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True
-        except subprocess.CalledProcessError:
-            return False
+        except: return False
 
     def handle_signal(self, signum, frame):
-        """Gracefully handle termination signals."""
-        LOG.info("Received signal %d, stopping...", signum)
         self.running = False
 
     def run(self):
-        """Main execution loop."""
         signal.signal(signal.SIGTERM, self.handle_signal)
         signal.signal(signal.SIGINT, self.handle_signal)
-        
         try:
             self.setup_namespace()
-            
             config = self.pick_random_config()
             self.connect(config)
-            
             last_check = time.time()
-            LOG.info("VPN is up. Starting health check loop (interval: %ds)", self.check_interval)
-            
             while self.running:
-                # Check if it's time for a health check
                 if time.time() - last_check >= self.check_interval:
-                    LOG.info("Performing health check...")
                     if not self.check_alive():
-                        LOG.warning("VPN connection health check failed! Rotating config...")
                         self.disconnect()
                         try:
-                            new_config = self.pick_random_config()
-                            self.connect(new_config)
-                            LOG.info("Successfully reconnected to %s", new_config)
-                        except Exception as e:
-                            LOG.error("Failed to reconnect: %s. Will retry later.", e)
-                    else:
-                        LOG.debug("Health check passed.")
+                            self.connect(self.pick_random_config())
+                        except: pass
                     last_check = time.time()
-                
                 time.sleep(1)
-                
         finally:
             self.cleanup()
-            LOG.info("Exited.")
 
 def main():
-    parser = argparse.ArgumentParser(description="Wireguard VPN in a separate network namespace")
-    parser.add_argument("--namespace", default=DEFAULT_NAMESPACE, help="Name of the network namespace")
-    parser.add_argument("--config", help="Path to a single Wireguard .conf file")
-    parser.add_argument("--configs", help="Path to a directory containing Wireguard .conf files")
-    parser.add_argument("--interval", type=int, default=900, help="Health check interval in seconds (default: 900)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
-    
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--namespace", default=DEFAULT_NAMESPACE)
+    parser.add_argument("--config")
+    parser.add_argument("--configs")
+    parser.add_argument("--interval", type=int, default=900)
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose/debug logging")
     args = parser.parse_args()
     
     logging.basicConfig(
@@ -239,26 +239,8 @@ def main():
         datefmt='%Y-%m-%d %H:%M:%S'
     )
     
-    config_to_use = args.config
-    configs_dir_to_use = args.configs
-    
-    if configs_dir_to_use:
-        config_to_use = None
-    elif not config_to_use:
-        parser.error("You must provide either --config or --configs")
-
-    manager = VPNManager(
-        namespace=args.namespace,
-        config=config_to_use,
-        configs_dir=configs_dir_to_use,
-        check_interval=args.interval
-    )
-    
-    try:
-        manager.run()
-    except Exception as e:
-        LOG.exception("A fatal error occurred")
-        sys.exit(1)
+    manager = VPNManager(namespace=args.namespace, config=args.config, configs_dir=args.configs, check_interval=args.interval)
+    manager.run()
 
 if __name__ == "__main__":
     main()
